@@ -1,0 +1,9 @@
+{
+  "schemaVersion": 1,
+  "id": "claude_golem",
+  "version": "1.0.0",
+  "name": "Claude Golem",
+  "environment": "*",
+  "entrypoints": { "main": ["golem.ClaudeGolem"] },
+  "depends": { "fabricloader": ">=0.20.1", "minecraft": "26.3", "java": ">=25", "fabric-api": "*" }
+}
