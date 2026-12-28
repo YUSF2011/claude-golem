@@ -49,6 +49,8 @@ public class ClaudeGolem implements ModInitializer {
                 .requires(Commands.hasPermission(Commands.LEVEL_GAMEMASTERS))
                 .executes(c -> menu(c.getSource()))
                 .then(Commands.literal("prompt").executes(c -> promptScreen(c.getSource())))
+                .then(Commands.literal("paste").then(Commands.argument("code", StringArgumentType.greedyString())
+                    .executes(c -> paste(c.getSource(), StringArgumentType.getString(c, "code")))))
                 .then(Commands.literal("menu").executes(c -> menu(c.getSource())))
                 .then(Commands.literal("build").then(Commands.argument("text", StringArgumentType.greedyString())
                     .executes(c -> { start(c.getSource(), StringArgumentType.getString(c, "text")); return 1; })))
@@ -132,9 +134,80 @@ public class ClaudeGolem implements ModInitializer {
     }
 
     private int promptScreen(CommandSourceStack src) throws CommandSyntaxException {
-        return show(src, "Ask Claude",
-                "{type:\"minecraft:text\",key:\"text\",label:\"What should I build?\",width:300,max_length:1000}",
-                submit("Start Build", "claude build $(text)") + "," + button("Settings", "claude menu"));
+        return show(src, "Paste Commands",
+                "{type:\"minecraft:text\",key:\"code\",label:\"Paste the code here\",width:300,max_length:8000}",
+                submit("Place It", "claude paste $(code)") + "," + button("Settings", "claude menu"));
+    }
+
+    /** Places pasted setblock/fill lines, split by ;; with ~ counted from the lowest corner. No AI needed. */
+    private int paste(CommandSourceStack src, String code) {
+        ServerLevel level = src.getLevel();
+        if (pos1 == null || pos2 == null || !level.dimension().toString().equals(areaDim)) {
+            tell(src, "Set both corners in this dimension first.");
+            return 0;
+        }
+        if (!busy.compareAndSet(false, true)) {
+            tell(src, "I'm still working on the last request.");
+            return 0;
+        }
+        stopped = false;
+        paused = false;
+        MinecraftServer server = src.getServer();
+        Vec3 pos = src.getPosition();
+        int[] base = {Math.min(pos1[0], pos2[0]), Math.min(pos1[1], pos2[1]), Math.min(pos1[2], pos2[2])};
+        groundY = base[1];
+        // The text box adds a backslash before quotes and backslashes, so take those off.
+        String clean = code.replaceAll("\\\\(.)", "$1");
+        run(server, level, pos, "kill " + GOLEM);
+        run(server, level, pos, "summon minecraft:copper_golem " + base[0] + " " + (base[1] + 1) + " " + base[2]
+                + " {NoAI:1b,Invulnerable:1b,PersistenceRequired:1b,Tags:[\"claude_golem\"],"
+                + "CustomName:\"Claude\",CustomNameVisible:1b,weather_state:\"oxidized\",next_weather_age:-2L}");
+        tell(src, "Placing...");
+
+        Thread.ofVirtual().start(() -> {
+            try {
+                for (String line : clean.split(";;")) {
+                    String text = line.trim().replaceFirst("^/", "");
+                    if (text.isEmpty()) continue;
+                    if (waitOrStop()) break;
+                    server.submit(() -> {
+                        if (stopped) return;
+                        String cmd = absolute(text, base);
+                        if (cmd == null || !inArea(cmd)) {
+                            tell(src, "Skipped (not setblock/fill inside the area): " + text);
+                            return;
+                        }
+                        moveGolem(server, level, pos, cmd);
+                        String result = execute(server, level, pos, cmd);
+                        if (!result.equals("ok")) tell(src, result);
+                    }).get();
+                    Thread.sleep((long) (1000 / speed));
+                }
+                server.execute(() -> tell(src, "Done."));
+            } catch (Exception e) {
+                server.execute(() -> tell(src, "Error: " + e.getMessage()));
+            } finally {
+                busy.set(false);
+            }
+        });
+        return 1;
+    }
+
+    /** Turns the ~ coordinates of a setblock or fill into numbers. Returns null for anything else. */
+    private static String absolute(String cmd, int[] base) {
+        String[] w = cmd.split(" ");
+        int count = w[0].equals("setblock") ? 3 : w[0].equals("fill") ? 6 : 0;
+        if (count == 0 || w.length <= count) return null;
+        try {
+            for (int i = 0; i < count; i++) {
+                String v = w[i + 1];
+                if (v.startsWith("~"))
+                    w[i + 1] = String.valueOf(base[i % 3] + (v.length() == 1 ? 0 : Integer.parseInt(v.substring(1))));
+            }
+        } catch (NumberFormatException e) {
+            return null;
+        }
+        return String.join(" ", w);
     }
 
     private int menu(CommandSourceStack src) throws CommandSyntaxException {
@@ -442,6 +515,10 @@ public class ClaudeGolem implements ModInitializer {
 
     private String run(MinecraftServer server, ServerLevel level, Vec3 pos, String cmd) {
         if (!allowed(cmd)) return "BLOCKED: command not allowed";
+        return execute(server, level, pos, cmd);
+    }
+
+    private String execute(MinecraftServer server, ServerLevel level, Vec3 pos, String cmd) {
         List<String> out = new ArrayList<>();
         CommandSource capture = new CommandSource() {
             public void sendSystemMessage(Component c) { out.add(c.getString()); }
